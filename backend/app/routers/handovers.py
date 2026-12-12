@@ -26,6 +26,36 @@ def _normalize(value):
     return value
 
 
+def _notable(event: dict) -> bool:
+    """Facts a handover must never bury (same list the prompt names), decided by rule, not by the LLM."""
+    f, cat = event.get("facts") or {}, event.get("category")
+    if cat in {"choking", "incident", "behavior", "condition"}:
+        return True
+    if cat == "meal":
+        staple, overall = f.get("staple_percent"), f.get("overall_percent")
+        low = staple if staple is not None else overall
+        return (low is not None and low < 50) or f.get("intake_level") in {"little", "none"}
+    if cat == "vital":
+        value = f.get("value")
+        if value is None:
+            return False
+        return (f.get("vital_type") == "temperature" and value >= 37.5) or (f.get("vital_type") == "spo2" and value < 93)
+    if cat == "medication":
+        return f.get("outcome") in {"refused", "missed"}
+    return f.get("outcome") == "declined"
+
+
+def _annotate(item: dict, by_id: dict) -> dict:
+    """Add resident ids, earliest time and the notable flag from the cited events (for display)."""
+    ids = [item["event_id"]] if item.get("event_id") else list(item.get("event_ids") or [])
+    cited = [by_id[i] for i in ids if i in by_id]
+    if not cited:
+        return item
+    residents = list(dict.fromkeys(e["resident_id"] for e in cited))
+    return {**item, "resident_ids": residents, "occurred_at": min(e["occurred_at"] for e in cited),
+            "notable": any(_notable(e) for e in cited)}
+
+
 def _get_facts(tx, since):
     events = tx.run('''MATCH (r:Resident)-[:HAS_EVENT]->(e:Event)-[:DERIVED_FROM]->(n:SourceNote)
       WHERE e.status='confirmed' AND e.occurred_at >= datetime($since)
@@ -42,7 +72,8 @@ def _get_facts(tx, since):
 @router.post("/generate")
 async def generate_handover(body: HandoverRequest):
     with driver.session() as session:
-        if not session.run("MATCH (s:Staff {id:$id}) RETURN s", id=body.staff_id).single():
+        staff = session.run("MATCH (s:Staff {id:$id}) RETURN s.name AS name, s.name_en AS name_en", id=body.staff_id).single()
+        if not staff:
             raise HTTPException(404, "Staff not found")
     now = datetime.now(settings.zone)
     start = now - timedelta(hours=body.period_hours)
@@ -67,8 +98,23 @@ async def generate_handover(body: HandoverRequest):
             elif request_id in valid_request_ids:
                 kept.append(item)
         sections[key] = kept
+    by_id = {e["event_id"]: e for e in events}
+    # The LLM sometimes lists the same fact under two headings; keep it where it was first stated.
+    seen: set[str] = set()
+    for key in ("observations", "follow_up", "care_done"):
+        unique = []
+        for item in sections[key]:
+            ids = set([item["event_id"]] if item.get("event_id") else item.get("event_ids") or [])
+            if ids and ids <= seen:
+                continue
+            seen |= ids
+            unique.append(item)
+        sections[key] = unique
+    for key in ("observations", "care_done", "follow_up"):
+        # Notable facts first, then in time order.
+        sections[key] = sorted((_annotate(item, by_id) for item in sections[key]), key=lambda item: (not item.get("notable"), item.get("occurred_at") or ""))
     sections["open_requests"] = [
-        {"request_id": q["request_id"], "resident_name": q["resident_name"], "text": f'{q["resident_name"]}: 「{q["text"]}」 ({STATUS_TEXT[body.lang].get(q["status"], q["status"])})',
+        {"request_id": q["request_id"], "resident_id": q["resident_id"], "resident_name": q["resident_name"], "request_text": q["text"], "category": q["category"], "text": f'{q["resident_name"]}: 「{q["text"]}」 ({STATUS_TEXT[body.lang].get(q["status"], q["status"])})',
          "status": q["status"], "created_at": q["created_at"]}
         for q in requests
     ]
@@ -83,4 +129,6 @@ async def generate_handover(body: HandoverRequest):
             session.run("MATCH (h:Handover {id:$hid}),(q:Request {id:$qid}) MERGE (h)-[:INCLUDES_REQUEST]->(q)", hid=handover_id, qid=request_id).consume()
         for resident_id in sorted({fact["resident_id"] for fact in events + requests}):
             session.run("MATCH (h:Handover {id:$hid}),(r:Resident {id:$rid}) MERGE (h)-[:COVERS]->(r)", hid=handover_id, rid=resident_id).consume()
-    return {"id": handover_id, "summary_text": composed.summary_text, "sections": sections, "cited_event_ids": cited_event_ids, "request_ids": request_ids}
+    return {"id": handover_id, "summary_text": composed.summary_text, "sections": sections, "cited_event_ids": cited_event_ids, "request_ids": request_ids,
+            "lang": body.lang, "period_start": start.isoformat(), "period_end": now.isoformat(), "created_at": now.isoformat(),
+            "author": {"id": body.staff_id, "name": staff["name"], "name_en": staff["name_en"]}}
