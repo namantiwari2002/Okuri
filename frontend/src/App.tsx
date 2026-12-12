@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, json } from './api';
+import { useVoice } from './voice';
 import { EventEditor, categoryBadge, fieldLabel, fieldText, optionLabel } from './EventEditor';
 import type { CategorySchema, DraftEvent } from './EventEditor';
 import { ProfilePanel } from './ProfilePanel';
 import { LifePreview } from './LifePreview';
 import { FormPrint } from './FormPrint';
+import { HandoverView, type Handover } from './HandoverView';
 import { formatDateTime, useI18n, type Lang } from './i18n';
 
 type Resident = { id: string; name: string; name_kana?: string; name_en?: string; room?: string; open_requests?: number; flags?: Array<{ rule: string; label: string; days?: string[]; event_ids: string[] }> };
@@ -14,8 +16,6 @@ type CareRequest = { id: string; text: string; category: string; status: string;
 type Timeline = { resident?: Resident; events: CareEvent[]; requests: CareRequest[] };
 type ExtractResponse = { note_id: string; resident_id: string; text: string; normalized_text?: string | null; events: CareEvent[] };
 type RequestResponse = CareRequest;
-type SpeechRecognitionLike = { lang: string; continuous: boolean; interimResults: boolean; onresult: ((event: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null; onerror: (() => void) | null; onend: (() => void) | null; start: () => void; stop: () => void };
-type WindowWithSpeech = Window & { SpeechRecognition?: new () => SpeechRecognitionLike; webkitSpeechRecognition?: new () => SpeechRecognitionLike };
 const QUESTION_KEYS = ['question.appetite', 'question.choking', 'question.medication', 'question.wandering', 'question.temperature', 'question.fluid', 'question.summary'] as const;
 type Translate = ReturnType<typeof useI18n>['t'];
 
@@ -104,25 +104,6 @@ function summarizeEvent(event: CareEvent, schema: CategorySchema | undefined, la
   });
   return pieces.join(lang === 'ja' ? ' · ' : ' · ') || (typeof event.note === 'string' ? event.note : '—');
 }
-function handoverEntry(value: unknown, lang: Lang, t: Translate, residents: Resident[]): string {
-  if (Array.isArray(value)) return value.map((entry) => handoverEntry(entry, lang, t, residents)).filter(Boolean).join(' · ');
-  if (!value || typeof value !== 'object') return readableEntry(value);
-  const entry = value as Record<string, unknown>;
-  const statement = entry.description || entry.text || entry.summary;
-  const statementText = statement ? readableEntry(statement) : '';
-  const matchingResident = residents.find((person) => person.id === entry.resident_id || person.name === entry.resident_name || person.name_en === entry.resident_name);
-  const residentName = matchingResident ? residentOptionName(matchingResident, lang) : entry.resident_name ? readableEntry(entry.resident_name) : '';
-  const summary = statementText.startsWith(`${residentName}:`) ? statementText : [residentName, statementText].filter(Boolean).join(' · ');
-  const details = entry.details && typeof entry.details === 'object' && !Array.isArray(entry.details) ? entry.details as Record<string, unknown> : null;
-  const formatField = (key: string, item: unknown) => {
-    const labels: Record<string, string> = { incident_type: t('detail.incident_type'), injury_observed: t('detail.injury_observed'), location: t('detail.location'), condition: t('detail.condition'), vital_type: t('detail.vital_type'), value: t('detail.value'), status: t('detail.status') };
-    const text = typeof item === 'boolean' ? (lang === 'ja' ? (item ? 'はい' : 'いいえ') : (item ? 'Yes' : 'No')) : typeof item === 'string' ? statusLabel(item, t) : readableEntry(item);
-    return `${labels[key] || key.replaceAll('_', ' ')}: ${text}`;
-  };
-  const detailText = details ? Object.entries(details).filter(([key]) => !['id', 'event_ids', 'resident_id'].includes(key)).map(([key, item]) => formatField(key, item)).join(' · ') : '';
-  const extraText = Object.entries(entry).filter(([key]) => !['id', 'event_ids', 'resident_id', 'request_id', 'created_at', 'resident_name', 'type', 'description', 'text', 'summary', 'details'].includes(key)).map(([key, item]) => formatField(key, item)).join(' · ');
-  return [summary, detailText, extraText].filter(Boolean).join(' — ') || readableEntry(value);
-}
 function Status({ value }: { value?: string }) {
   const { t } = useI18n();
   return <span className={`badge status-${value || 'unknown'}`}>{statusLabel(value, t)}</span>;
@@ -131,16 +112,6 @@ function ErrorBox({ message }: { message: string }) { return <div className="err
 function Loading({ label }: { label?: string }) { const { t } = useI18n(); return <div className="loading" role="status">{label || t('common.loading')}</div>; }
 function PanelTitle({ eyebrow, children, aside }: { eyebrow?: string; children: React.ReactNode; aside?: React.ReactNode }) {
   return <div className="panel-title">{eyebrow && <span className="eyebrow">{eyebrow}</span>}<div className="title-row"><h2>{children}</h2>{aside}</div></div>;
-}
-function useSpeech(onText: (text: string) => void, lang: string) {
-  return useMemo(() => {
-    const speechWindow = window as WindowWithSpeech;
-    const Constructor = speechWindow.SpeechRecognition || speechWindow.webkitSpeechRecognition;
-    if (!Constructor) return null;
-    const instance = new Constructor(); instance.lang = lang; instance.continuous = true; instance.interimResults = true;
-    instance.onresult = (event) => onText(Array.from(event.results).map((result) => result[0].transcript).join(''));
-    return instance;
-  }, [lang, onText]);
 }
 function LanguageToggle() {
   const { lang, setLang, t } = useI18n();
@@ -203,15 +174,13 @@ function WorkerView({ residents, staff, residentId, setResidentId, schemas, sche
   const [staffId, setStaffId] = useState(''); const [text, setText] = useState('');
   const [language, setLanguage] = useState<'ja-JP' | 'en-US'>(() => lang === 'ja' ? 'ja-JP' : 'en-US');
   useEffect(() => { setLanguage(lang === 'ja' ? 'ja-JP' : 'en-US'); }, [lang]);
-  const [recording, setRecording] = useState(false); const [draft, setDraft] = useState<ExtractResponse | null>(null);
+  const [draft, setDraft] = useState<ExtractResponse | null>(null);
   const [extracting, setExtracting] = useState(false); const [saving, setSaving] = useState(false);
   const [extractError, setExtractError] = useState(''); const [saveError, setSaveError] = useState(''); const [savedMessage, setSavedMessage] = useState('');
   const [timeline, setTimeline] = useState<Timeline | null>(null); const [timelineLoading, setTimelineLoading] = useState(false); const [timelineError, setTimelineError] = useState('');
   const [requests, setRequests] = useState<CareRequest[]>([]); const [requestsLoading, setRequestsLoading] = useState(true); const [requestsError, setRequestsError] = useState(''); const [requestBusy, setRequestBusy] = useState('');
-  const [handover, setHandover] = useState<Record<string, unknown> | null>(null); const [handoverLang, setHandoverLang] = useState<Lang | null>(null); const [handoverLoading, setHandoverLoading] = useState(false); const [handoverError, setHandoverError] = useState('');
-  const speechBase = useRef('');
-  const onSpeechText = useCallback((spoken: string) => setText(`${speechBase.current}${speechBase.current && spoken ? ' ' : ''}${spoken}`), []);
-  const recognition = useSpeech(onSpeechText, language);
+  const [handover, setHandover] = useState<Handover | null>(null); const [handoverLang, setHandoverLang] = useState<Lang | null>(null); const [handoverLoading, setHandoverLoading] = useState(false); const [handoverError, setHandoverError] = useState('');
+  const { supported: recognition, recording, transcribing, hearing, busy: voiceBusy, error: speechError, toggle: toggleRecording } = useVoice(language, text, setText, t);
   const selectedResident = residents.find((person) => person.id === residentId);
   useEffect(() => { if (workers.length && !staffId) setStaffId(workers[0].id); }, [workers, staffId]);
   const loadTimeline = useCallback(async () => {
@@ -228,11 +197,6 @@ function WorkerView({ residents, staff, residentId, setResidentId, schemas, sche
     finally { setRequestsLoading(false); }
   }, [t]);
   useEffect(() => { void loadTimeline(); }, [loadTimeline]); useEffect(() => { void loadRequests(); }, [loadRequests]);
-  const toggleRecording = () => {
-    if (!recognition) return;
-    if (recording) { recognition.stop(); setRecording(false); }
-    else { speechBase.current = text.trimEnd(); recognition.onend = () => setRecording(false); recognition.onerror = () => setRecording(false); recognition.start(); setRecording(true); }
-  };
   const extract = async () => {
     setExtractError(''); setSavedMessage('');
     if (!residentId || !staffId || !text.trim()) { setExtractError(t('worker.requiredInput')); return; }
@@ -258,7 +222,7 @@ function WorkerView({ residents, staff, residentId, setResidentId, schemas, sche
   const generateHandover = async () => {
     if (!staffId) { setHandoverError(t('worker.selectStaff')); return; }
     setHandoverLoading(true); setHandoverError('');
-    try { setHandover(await api<Record<string, unknown>>('/handovers/generate', json({ period_hours: 12, staff_id: staffId, lang }))); setHandoverLang(lang); }
+    try { setHandover(await api<Handover>('/handovers/generate', json({ period_hours: 12, staff_id: staffId, lang }))); setHandoverLang(lang); }
     catch (error) { setHandoverError(errorText(error, t)); }
     finally { setHandoverLoading(false); }
   };
@@ -268,9 +232,9 @@ function WorkerView({ residents, staff, residentId, setResidentId, schemas, sche
       <PanelTitle eyebrow={`01 · ${t('worker.recordMarker')}`} aside={<span className="quiet-label">{t('worker.draftNotice')}</span>}>{t('worker.careNote')}</PanelTitle>
       <div className="form-row"><label>{t('worker.resident')}<select value={residentId} onChange={(event) => { setResidentId(event.target.value); setDraft(null); }}><option value="">{t('worker.selectResident')}</option>{residents.map((person) => <option key={person.id} value={person.id}>{residentOptionName(person, lang)}{person.room ? ` · ${person.room}` : ''}</option>)}</select></label>
         <label>{t('worker.staff')}<select value={staffId} onChange={(event) => setStaffId(event.target.value)}><option value="">{t('common.select')}</option>{workers.map((person) => <option key={person.id} value={person.id}>{lang === 'en' && person.name_en ? `${person.name_en} (${person.name})` : person.name}</option>)}</select></label></div>
-      <div className="record-controls"><div><span className="field-caption">{t('worker.voice')}</span><button className={`record-button ${recording ? 'recording' : ''}`} onClick={toggleRecording} disabled={!recognition} aria-pressed={recording}><span className="record-dot" />{recording ? t('worker.stop') : t('worker.record')}</button></div>
+      <div className="record-controls"><div><span className="field-caption">{t('worker.voice')}</span><button className={`record-button ${recording ? 'recording' : ''}`} onClick={toggleRecording} disabled={!recognition || voiceBusy} aria-pressed={recording}><span className="record-dot" />{transcribing ? t('speech.transcribing') : recording ? t('worker.stop') : t('worker.record')}</button></div>
         <label className="language-select">{t('worker.speechLanguage')}<select value={language} onChange={(event) => setLanguage(event.target.value as 'ja-JP' | 'en-US')}><option value="ja-JP">日本語</option><option value="en-US">English</option></select></label></div>
-      {!recognition && <p className="notice">{t('worker.speechUnsupported')}</p>}{recognition && <p className="microcopy">{t('worker.speechHelp')}</p>}
+      {!recognition && <p className="notice">{t('worker.speechUnsupported')}</p>}{recognition && <p className="microcopy">{t('worker.speechHelp')}</p>}{recording && <p className="microcopy" role="status">{hearing ? t('speech.hearing') : t('speech.listening')}</p>}{speechError && <p className="notice" role="alert">{speechError}</p>}
       <label className="textarea-label">{t('worker.noteText')}<textarea value={text} onChange={(event) => setText(event.target.value)} rows={5} placeholder={t('worker.notePlaceholder')} /></label>
       {extractError && <ErrorBox message={extractError} />}{savedMessage && <div className="success-box" role="status">{savedMessage}</div>}
       <button className="button primary extract-button" onClick={() => void extract()} disabled={extracting}>{extracting ? t('worker.extracting') : t('worker.extract')}</button>
@@ -279,17 +243,18 @@ function WorkerView({ residents, staff, residentId, setResidentId, schemas, sche
       {draft && !schemaLoading && schemas.length > 0 && <EventEditor events={draft.events} schemas={schemas} onChange={(events) => setDraft((current) => current ? { ...current, events } : current)} onConfirm={() => void confirm()} saving={saving} saveError={saveError} onClose={() => { setDraft(null); setSaveError(''); }} />}
       {draft && !schemaLoading && schemas.length === 0 && !schemaError && <div className="error-box">{t('worker.schemaEmpty')}</div>}
     </section>
-    <aside className="side-column"><div className="record-panels"><section className="panel timeline-panel"><PanelTitle eyebrow={t('timeline.heading')}>{selectedResident ? displayName(selectedResident, lang) : t('worker.resident')} <span className="english-title">{t('timeline.title')}</span></PanelTitle>
+    <section className="panel timeline-panel"><PanelTitle eyebrow={t('timeline.heading')}>{selectedResident ? displayName(selectedResident, lang) : t('worker.resident')} <span className="english-title">{t('timeline.title')}</span></PanelTitle>
       {timelineLoading ? <Loading /> : timelineError ? <><ErrorBox message={timelineError} /><button className="button small secondary" onClick={() => void loadTimeline()}>{t('common.retry')}</button></> : <div className="timeline-list">{timeline?.events?.length ? timeline.events.map((event, index) => { const schema = schemas.find((item) => item.category === event.category); return <article className="timeline-item" key={event.id || index}><span className="timeline-dot" /><div><div className="timeline-meta"><span className="category-badge">{categoryBadge(schema, event.category, lang)}</span><time>{displayTime(event.occurred_at || event.recorded_at, lang, t)}{event.time_stated === false && <small className="estimated-label">{t('timeline.estimated')}</small>}</time></div><strong>{summarizeEvent(event, schema, lang)}</strong>{event.evidence_quote && <p className="timeline-quote">{event.evidence_quote}</p>}<span className="timeline-status">{statusLabel(event.status || 'confirmed', t)}</span></div></article>; }) : <p className="empty-state">{t('timeline.noEvents')}</p>}</div>}
-      <button className="text-button refresh-link" onClick={() => void loadTimeline()}>{t('timeline.refresh')}</button></section><ProfilePanel residentId={residentId} compact /></div>
+      <button className="text-button refresh-link" onClick={() => void loadTimeline()}>{t('timeline.refresh')}</button></section>
+      <ProfilePanel residentId={residentId} compact />
       <section className="panel requests-panel"><PanelTitle eyebrow={t('requests.team')}>{t('requests.title')}</PanelTitle>
         {requestsError && <ErrorBox message={requestsError} />}{requestsLoading ? <Loading /> : requests.length === 0 ? <p className="empty-state">{t('requests.none')}</p> : <div className="request-list">{requests.map((request) => { const next: [string, 'requests.acknowledge' | 'requests.start' | 'requests.complete'] = request.status === 'submitted' ? ['acknowledged', 'requests.acknowledge'] : request.status === 'acknowledged' ? ['in_progress', 'requests.start'] : ['completed', 'requests.complete']; return <article className="request-row" key={request.id}><div className="request-top"><strong>{requestResidentName(residents, request.resident_id, request.resident_name, lang) || (selectedResident ? displayName(selectedResident, lang) : t('worker.resident'))}</strong><Status value={request.status} /></div><p>{request.text}</p><div className="request-bottom"><span>{categoryName(request.category, t)}</span><button className="button small secondary" disabled={requestBusy === request.id} onClick={() => void updateRequest(request, next[0])}>{requestBusy === request.id ? t('requests.updating') : t(next[1])}</button></div></article>; })}</div>}
         <button className="text-button refresh-link" onClick={() => void loadRequests()}>{t('requests.refresh')}</button></section>
       <section className="panel handover-panel"><PanelTitle eyebrow={t('handover.title')}>{t('handover.title')}</PanelTitle><p className="subdued">{t('handover.description')}</p>
         {handoverError && <ErrorBox message={handoverError} />}<button className="button secondary" onClick={() => void generateHandover()} disabled={handoverLoading}>{handoverLoading ? t('handover.generating') : t('handover.generate')}</button>
-        {handover && <div className="handover-result">{handoverLang !== lang && <p className="microcopy language-result-hint">{t(handoverLang === 'ja' ? 'handover.languageHintJa' : 'handover.languageHintEn')}</p>}<h3>{String(handover.summary_text || t('handover.defaultTitle'))}</h3>{typeof handover.sections === 'object' && handover.sections !== null && ['observations', 'care_done', 'open_requests', 'follow_up'].map((section) => { const entries = (handover.sections as Record<string, unknown>)[section]; const title = t(`handover.section.${section}` as Parameters<Translate>[0]); return <section key={section}><h4>{title}</h4>{Array.isArray(entries) ? entries.length ? entries.map((entry, index) => <p key={index}>{handoverEntry(entry, lang, t, residents)}</p>) : <p className="empty-state">{t('common.none')}</p> : entries ? <p>{handoverEntry(entries, lang, t, residents)}</p> : <p className="empty-state">{t('common.none')}</p>}</section>; })}{Array.isArray(handover.cited_event_ids) && <details className="citations"><summary>{t('handover.sourceEvents', { n: (handover.cited_event_ids as unknown[]).length })}</summary><span>{(handover.cited_event_ids as unknown[]).map(showValue).join(', ') || '—'}</span></details>}</div>}
+        {handover && <>{handoverLang !== lang && <p className="microcopy language-result-hint">{t(handoverLang === 'ja' ? 'handover.languageHintJa' : 'handover.languageHintEn')}</p>}<HandoverView data={handover} people={residents} uiLang={lang} /></>}
       </section>
-    </aside></div>
+    </div>
   </>;
 }
 
@@ -298,10 +263,9 @@ function ResidentView({ residents, residentId, setResidentId }: { residents: Res
   const [category, setCategory] = useState(''); const [text, setText] = useState('');
   const [language, setLanguage] = useState<'ja-JP' | 'en-US'>(() => lang === 'ja' ? 'ja-JP' : 'en-US');
   useEffect(() => { setLanguage(lang === 'ja' ? 'ja-JP' : 'en-US'); }, [lang]);
-  const [recording, setRecording] = useState(false); const [submitting, setSubmitting] = useState(false); const [submitError, setSubmitError] = useState(''); const [success, setSuccess] = useState('');
+  const [submitting, setSubmitting] = useState(false); const [submitError, setSubmitError] = useState(''); const [success, setSuccess] = useState('');
   const [requests, setRequests] = useState<CareRequest[]>([]); const [requestError, setRequestError] = useState(''); const [requestLoading, setRequestLoading] = useState(false);
-  const speechBase = useRef(''); const onSpeechText = useCallback((spoken: string) => setText(`${speechBase.current}${speechBase.current && spoken ? ' ' : ''}${spoken}`), []);
-  const recognition = useSpeech(onSpeechText, language); const selectedResident = residents.find((person) => person.id === residentId);
+  const { supported: recognition, recording, transcribing, hearing, busy: voiceBusy, error: speechError, toggle: toggleRecording } = useVoice(language, text, setText, t); const selectedResident = residents.find((person) => person.id === residentId);
   const refreshMyRequests = useCallback(async (quiet = false) => {
     if (!residentId) return;
     if (!quiet) setRequestLoading(true); setRequestError('');
@@ -310,11 +274,6 @@ function ResidentView({ residents, residentId, setResidentId }: { residents: Res
     finally { if (!quiet) setRequestLoading(false); }
   }, [residentId, t]);
   useEffect(() => { void refreshMyRequests(); const timer = window.setInterval(() => void refreshMyRequests(true), 5000); return () => window.clearInterval(timer); }, [refreshMyRequests]);
-  const toggleRecording = () => {
-    if (!recognition) return;
-    if (recording) { recognition.stop(); setRecording(false); }
-    else { speechBase.current = text.trimEnd(); recognition.onend = () => setRecording(false); recognition.onerror = () => setRecording(false); recognition.start(); setRecording(true); }
-  };
   const submit = async () => {
     setSubmitError(''); setSuccess('');
     if (!residentId || (!category && !text.trim())) { setSubmitError(t('resident.submitError')); return; }
@@ -328,8 +287,8 @@ function ResidentView({ residents, residentId, setResidentId }: { residents: Res
     <section className="panel demo-selector"><label>{t('resident.demoSelector')}<select value={residentId} onChange={(event) => { if (event.target.value !== residentId) { setRequests([]); setSuccess(''); } setResidentId(event.target.value); }}><option value="">{t('resident.chooseResident')}</option>{residents.map((person) => <option key={person.id} value={person.id}>{residentOptionName(person, lang)}{person.room ? ` · ${person.room}` : ''}</option>)}</select></label><span>{t('resident.demoMode')}</span></section>
     <div className="need-grid" aria-label={t('resident.requestType')}>{choices.map(([value, label, icon]) => <button key={value} className={`need-button ${category === value ? 'selected' : ''}`} onClick={() => setCategory(category === value ? '' : value)} aria-pressed={category === value}><span className="need-icon" aria-hidden="true">{icon}</span><strong>{t(label)}</strong></button>)}</div>
     <button className={`feeling-unwell-button ${category === 'feeling_unwell' ? 'selected' : ''}`} onClick={() => setCategory(category === 'feeling_unwell' ? '' : 'feeling_unwell')} aria-pressed={category === 'feeling_unwell'}>{t('resident.feelingUnwell')}</button>
-    <section className="panel resident-message"><div className="message-heading"><div><h2>{t('resident.tellUs')}</h2><p>{t('resident.addMessage')}</p></div><div className="speech-actions"><select aria-label={t('worker.speechLanguage')} value={language} onChange={(event) => setLanguage(event.target.value as 'ja-JP' | 'en-US')}><option value="ja-JP">日本語</option><option value="en-US">English</option></select><button className={`record-button resident-record ${recording ? 'recording' : ''}`} disabled={!recognition} onClick={toggleRecording}><span className="record-dot" />{recording ? t('worker.stop') : t('worker.record')}</button></div></div>
-      {!recognition && <p className="notice">{t('resident.speechUnavailable')}</p>}<textarea aria-label={t('resident.requestMessage')} value={text} onChange={(event) => setText(event.target.value)} rows={3} placeholder={t('resident.typeHere')} />
+    <section className="panel resident-message"><div className="message-heading"><div><h2>{t('resident.tellUs')}</h2><p>{t('resident.addMessage')}</p></div><div className="speech-actions"><select aria-label={t('worker.speechLanguage')} value={language} onChange={(event) => setLanguage(event.target.value as 'ja-JP' | 'en-US')}><option value="ja-JP">日本語</option><option value="en-US">English</option></select><button className={`record-button resident-record ${recording ? 'recording' : ''}`} disabled={!recognition || voiceBusy} onClick={toggleRecording}><span className="record-dot" />{transcribing ? t('speech.transcribing') : recording ? t('worker.stop') : t('worker.record')}</button></div></div>
+      {!recognition && <p className="notice">{t('resident.speechUnavailable')}</p>}{recording && <p className="microcopy" role="status">{hearing ? t('speech.hearing') : t('speech.listening')}</p>}{speechError && <p className="notice" role="alert">{speechError}</p>}<textarea aria-label={t('resident.requestMessage')} value={text} onChange={(event) => setText(event.target.value)} rows={3} placeholder={t('resident.typeHere')} />
       {submitError && <ErrorBox message={submitError} />}{success && <div className="success-box" role="status">{success}</div>}<button className="button primary submit-request" disabled={submitting} onClick={() => void submit()}>{submitting ? t('resident.sending') : t('resident.send')}</button>
       <p className="safety-note">{t('resident.safety')}</p>
     </section>

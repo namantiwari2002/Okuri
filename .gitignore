@@ -16,3 +16,6 @@ dist/
 # Local noise
 *.log
 .DS_Store
+
+# start.sh logs and pids
+.run/

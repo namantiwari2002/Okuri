@@ -5,12 +5,14 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
 from app.graph import close_graph, driver, initialize_graph
-from app.routers import core, forms, handovers, notes, requests, supervisor
+from app import stt
+from app.routers import core, forms, handovers, notes, requests, speech, supervisor
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     initialize_graph()
+    stt.warm_up()
     yield
     close_graph()
 
@@ -23,6 +25,7 @@ app.include_router(notes.router)
 app.include_router(requests.router)
 app.include_router(handovers.router)
 app.include_router(supervisor.router)
+app.include_router(speech.router)
 
 
 @app.get("/health")
