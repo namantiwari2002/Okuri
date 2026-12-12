@@ -11,6 +11,8 @@ dependencies = [
   "pydantic>=2.9",
   "python-dotenv>=1.0",
   "tzdata>=2024.1",
+  "faster-whisper>=1.2.1",
+  "mlx-whisper>=0.4.3",
 ]
 
 [tool.uv]

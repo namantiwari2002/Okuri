@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, json } from './api';
+import { useVoice } from './voice';
 import { EventEditor, categoryBadge, fieldLabel, fieldText, optionLabel } from './EventEditor';
 import type { CategorySchema, DraftEvent } from './EventEditor';
 import { ProfilePanel } from './ProfilePanel';
@@ -14,8 +15,6 @@ type CareRequest = { id: string; text: string; category: string; status: string;
 type Timeline = { resident?: Resident; events: CareEvent[]; requests: CareRequest[] };
 type ExtractResponse = { note_id: string; resident_id: string; text: string; normalized_text?: string | null; events: CareEvent[] };
 type RequestResponse = CareRequest;
-type SpeechRecognitionLike = { lang: string; continuous: boolean; interimResults: boolean; onresult: ((event: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null; onerror: (() => void) | null; onend: (() => void) | null; start: () => void; stop: () => void };
-type WindowWithSpeech = Window & { SpeechRecognition?: new () => SpeechRecognitionLike; webkitSpeechRecognition?: new () => SpeechRecognitionLike };
 const QUESTION_KEYS = ['question.appetite', 'question.choking', 'question.medication', 'question.wandering', 'question.temperature', 'question.fluid', 'question.summary'] as const;
 type Translate = ReturnType<typeof useI18n>['t'];
 
@@ -132,16 +131,6 @@ function Loading({ label }: { label?: string }) { const { t } = useI18n(); retur
 function PanelTitle({ eyebrow, children, aside }: { eyebrow?: string; children: React.ReactNode; aside?: React.ReactNode }) {
   return <div className="panel-title">{eyebrow && <span className="eyebrow">{eyebrow}</span>}<div className="title-row"><h2>{children}</h2>{aside}</div></div>;
 }
-function useSpeech(onText: (text: string) => void, lang: string) {
-  return useMemo(() => {
-    const speechWindow = window as WindowWithSpeech;
-    const Constructor = speechWindow.SpeechRecognition || speechWindow.webkitSpeechRecognition;
-    if (!Constructor) return null;
-    const instance = new Constructor(); instance.lang = lang; instance.continuous = true; instance.interimResults = true;
-    instance.onresult = (event) => onText(Array.from(event.results).map((result) => result[0].transcript).join(''));
-    return instance;
-  }, [lang, onText]);
-}
 function LanguageToggle() {
   const { lang, setLang, t } = useI18n();
   return <div className="language-toggle" role="group" aria-label={t('language.label')}>
@@ -203,15 +192,13 @@ function WorkerView({ residents, staff, residentId, setResidentId, schemas, sche
   const [staffId, setStaffId] = useState(''); const [text, setText] = useState('');
   const [language, setLanguage] = useState<'ja-JP' | 'en-US'>(() => lang === 'ja' ? 'ja-JP' : 'en-US');
   useEffect(() => { setLanguage(lang === 'ja' ? 'ja-JP' : 'en-US'); }, [lang]);
-  const [recording, setRecording] = useState(false); const [draft, setDraft] = useState<ExtractResponse | null>(null);
+  const [draft, setDraft] = useState<ExtractResponse | null>(null);
   const [extracting, setExtracting] = useState(false); const [saving, setSaving] = useState(false);
   const [extractError, setExtractError] = useState(''); const [saveError, setSaveError] = useState(''); const [savedMessage, setSavedMessage] = useState('');
   const [timeline, setTimeline] = useState<Timeline | null>(null); const [timelineLoading, setTimelineLoading] = useState(false); const [timelineError, setTimelineError] = useState('');
   const [requests, setRequests] = useState<CareRequest[]>([]); const [requestsLoading, setRequestsLoading] = useState(true); const [requestsError, setRequestsError] = useState(''); const [requestBusy, setRequestBusy] = useState('');
   const [handover, setHandover] = useState<Record<string, unknown> | null>(null); const [handoverLang, setHandoverLang] = useState<Lang | null>(null); const [handoverLoading, setHandoverLoading] = useState(false); const [handoverError, setHandoverError] = useState('');
-  const speechBase = useRef('');
-  const onSpeechText = useCallback((spoken: string) => setText(`${speechBase.current}${speechBase.current && spoken ? ' ' : ''}${spoken}`), []);
-  const recognition = useSpeech(onSpeechText, language);
+  const { supported: recognition, recording, transcribing, hearing, busy: voiceBusy, error: speechError, toggle: toggleRecording } = useVoice(language, text, setText, t);
   const selectedResident = residents.find((person) => person.id === residentId);
   useEffect(() => { if (workers.length && !staffId) setStaffId(workers[0].id); }, [workers, staffId]);
   const loadTimeline = useCallback(async () => {
@@ -228,11 +215,6 @@ function WorkerView({ residents, staff, residentId, setResidentId, schemas, sche
     finally { setRequestsLoading(false); }
   }, [t]);
   useEffect(() => { void loadTimeline(); }, [loadTimeline]); useEffect(() => { void loadRequests(); }, [loadRequests]);
-  const toggleRecording = () => {
-    if (!recognition) return;
-    if (recording) { recognition.stop(); setRecording(false); }
-    else { speechBase.current = text.trimEnd(); recognition.onend = () => setRecording(false); recognition.onerror = () => setRecording(false); recognition.start(); setRecording(true); }
-  };
   const extract = async () => {
     setExtractError(''); setSavedMessage('');
     if (!residentId || !staffId || !text.trim()) { setExtractError(t('worker.requiredInput')); return; }
@@ -268,9 +250,9 @@ function WorkerView({ residents, staff, residentId, setResidentId, schemas, sche
       <PanelTitle eyebrow={`01 · ${t('worker.recordMarker')}`} aside={<span className="quiet-label">{t('worker.draftNotice')}</span>}>{t('worker.careNote')}</PanelTitle>
       <div className="form-row"><label>{t('worker.resident')}<select value={residentId} onChange={(event) => { setResidentId(event.target.value); setDraft(null); }}><option value="">{t('worker.selectResident')}</option>{residents.map((person) => <option key={person.id} value={person.id}>{residentOptionName(person, lang)}{person.room ? ` · ${person.room}` : ''}</option>)}</select></label>
         <label>{t('worker.staff')}<select value={staffId} onChange={(event) => setStaffId(event.target.value)}><option value="">{t('common.select')}</option>{workers.map((person) => <option key={person.id} value={person.id}>{lang === 'en' && person.name_en ? `${person.name_en} (${person.name})` : person.name}</option>)}</select></label></div>
-      <div className="record-controls"><div><span className="field-caption">{t('worker.voice')}</span><button className={`record-button ${recording ? 'recording' : ''}`} onClick={toggleRecording} disabled={!recognition} aria-pressed={recording}><span className="record-dot" />{recording ? t('worker.stop') : t('worker.record')}</button></div>
+      <div className="record-controls"><div><span className="field-caption">{t('worker.voice')}</span><button className={`record-button ${recording ? 'recording' : ''}`} onClick={toggleRecording} disabled={!recognition || voiceBusy} aria-pressed={recording}><span className="record-dot" />{transcribing ? t('speech.transcribing') : recording ? t('worker.stop') : t('worker.record')}</button></div>
         <label className="language-select">{t('worker.speechLanguage')}<select value={language} onChange={(event) => setLanguage(event.target.value as 'ja-JP' | 'en-US')}><option value="ja-JP">日本語</option><option value="en-US">English</option></select></label></div>
-      {!recognition && <p className="notice">{t('worker.speechUnsupported')}</p>}{recognition && <p className="microcopy">{t('worker.speechHelp')}</p>}
+      {!recognition && <p className="notice">{t('worker.speechUnsupported')}</p>}{recognition && <p className="microcopy">{t('worker.speechHelp')}</p>}{recording && <p className="microcopy" role="status">{hearing ? t('speech.hearing') : t('speech.listening')}</p>}{speechError && <p className="notice" role="alert">{speechError}</p>}
       <label className="textarea-label">{t('worker.noteText')}<textarea value={text} onChange={(event) => setText(event.target.value)} rows={5} placeholder={t('worker.notePlaceholder')} /></label>
       {extractError && <ErrorBox message={extractError} />}{savedMessage && <div className="success-box" role="status">{savedMessage}</div>}
       <button className="button primary extract-button" onClick={() => void extract()} disabled={extracting}>{extracting ? t('worker.extracting') : t('worker.extract')}</button>
@@ -298,10 +280,9 @@ function ResidentView({ residents, residentId, setResidentId }: { residents: Res
   const [category, setCategory] = useState(''); const [text, setText] = useState('');
   const [language, setLanguage] = useState<'ja-JP' | 'en-US'>(() => lang === 'ja' ? 'ja-JP' : 'en-US');
   useEffect(() => { setLanguage(lang === 'ja' ? 'ja-JP' : 'en-US'); }, [lang]);
-  const [recording, setRecording] = useState(false); const [submitting, setSubmitting] = useState(false); const [submitError, setSubmitError] = useState(''); const [success, setSuccess] = useState('');
+  const [submitting, setSubmitting] = useState(false); const [submitError, setSubmitError] = useState(''); const [success, setSuccess] = useState('');
   const [requests, setRequests] = useState<CareRequest[]>([]); const [requestError, setRequestError] = useState(''); const [requestLoading, setRequestLoading] = useState(false);
-  const speechBase = useRef(''); const onSpeechText = useCallback((spoken: string) => setText(`${speechBase.current}${speechBase.current && spoken ? ' ' : ''}${spoken}`), []);
-  const recognition = useSpeech(onSpeechText, language); const selectedResident = residents.find((person) => person.id === residentId);
+  const { supported: recognition, recording, transcribing, hearing, busy: voiceBusy, error: speechError, toggle: toggleRecording } = useVoice(language, text, setText, t); const selectedResident = residents.find((person) => person.id === residentId);
   const refreshMyRequests = useCallback(async (quiet = false) => {
     if (!residentId) return;
     if (!quiet) setRequestLoading(true); setRequestError('');
@@ -310,11 +291,6 @@ function ResidentView({ residents, residentId, setResidentId }: { residents: Res
     finally { if (!quiet) setRequestLoading(false); }
   }, [residentId, t]);
   useEffect(() => { void refreshMyRequests(); const timer = window.setInterval(() => void refreshMyRequests(true), 5000); return () => window.clearInterval(timer); }, [refreshMyRequests]);
-  const toggleRecording = () => {
-    if (!recognition) return;
-    if (recording) { recognition.stop(); setRecording(false); }
-    else { speechBase.current = text.trimEnd(); recognition.onend = () => setRecording(false); recognition.onerror = () => setRecording(false); recognition.start(); setRecording(true); }
-  };
   const submit = async () => {
     setSubmitError(''); setSuccess('');
     if (!residentId || (!category && !text.trim())) { setSubmitError(t('resident.submitError')); return; }
@@ -328,8 +304,8 @@ function ResidentView({ residents, residentId, setResidentId }: { residents: Res
     <section className="panel demo-selector"><label>{t('resident.demoSelector')}<select value={residentId} onChange={(event) => { if (event.target.value !== residentId) { setRequests([]); setSuccess(''); } setResidentId(event.target.value); }}><option value="">{t('resident.chooseResident')}</option>{residents.map((person) => <option key={person.id} value={person.id}>{residentOptionName(person, lang)}{person.room ? ` · ${person.room}` : ''}</option>)}</select></label><span>{t('resident.demoMode')}</span></section>
     <div className="need-grid" aria-label={t('resident.requestType')}>{choices.map(([value, label, icon]) => <button key={value} className={`need-button ${category === value ? 'selected' : ''}`} onClick={() => setCategory(category === value ? '' : value)} aria-pressed={category === value}><span className="need-icon" aria-hidden="true">{icon}</span><strong>{t(label)}</strong></button>)}</div>
     <button className={`feeling-unwell-button ${category === 'feeling_unwell' ? 'selected' : ''}`} onClick={() => setCategory(category === 'feeling_unwell' ? '' : 'feeling_unwell')} aria-pressed={category === 'feeling_unwell'}>{t('resident.feelingUnwell')}</button>
-    <section className="panel resident-message"><div className="message-heading"><div><h2>{t('resident.tellUs')}</h2><p>{t('resident.addMessage')}</p></div><div className="speech-actions"><select aria-label={t('worker.speechLanguage')} value={language} onChange={(event) => setLanguage(event.target.value as 'ja-JP' | 'en-US')}><option value="ja-JP">日本語</option><option value="en-US">English</option></select><button className={`record-button resident-record ${recording ? 'recording' : ''}`} disabled={!recognition} onClick={toggleRecording}><span className="record-dot" />{recording ? t('worker.stop') : t('worker.record')}</button></div></div>
-      {!recognition && <p className="notice">{t('resident.speechUnavailable')}</p>}<textarea aria-label={t('resident.requestMessage')} value={text} onChange={(event) => setText(event.target.value)} rows={3} placeholder={t('resident.typeHere')} />
+    <section className="panel resident-message"><div className="message-heading"><div><h2>{t('resident.tellUs')}</h2><p>{t('resident.addMessage')}</p></div><div className="speech-actions"><select aria-label={t('worker.speechLanguage')} value={language} onChange={(event) => setLanguage(event.target.value as 'ja-JP' | 'en-US')}><option value="ja-JP">日本語</option><option value="en-US">English</option></select><button className={`record-button resident-record ${recording ? 'recording' : ''}`} disabled={!recognition || voiceBusy} onClick={toggleRecording}><span className="record-dot" />{transcribing ? t('speech.transcribing') : recording ? t('worker.stop') : t('worker.record')}</button></div></div>
+      {!recognition && <p className="notice">{t('resident.speechUnavailable')}</p>}{recording && <p className="microcopy" role="status">{hearing ? t('speech.hearing') : t('speech.listening')}</p>}{speechError && <p className="notice" role="alert">{speechError}</p>}<textarea aria-label={t('resident.requestMessage')} value={text} onChange={(event) => setText(event.target.value)} rows={3} placeholder={t('resident.typeHere')} />
       {submitError && <ErrorBox message={submitError} />}{success && <div className="success-box" role="status">{success}</div>}<button className="button primary submit-request" disabled={submitting} onClick={() => void submit()}>{submitting ? t('resident.sending') : t('resident.send')}</button>
       <p className="safety-note">{t('resident.safety')}</p>
     </section>

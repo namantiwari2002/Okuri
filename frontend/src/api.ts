@@ -1,4 +1,7 @@
-export const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:8012';
+// Same-origin by default: Vite proxies /api to the backend on localhost and
+// through Tailscale Serve. Set VITE_API_URL only if the UI is hosted apart
+// from the backend.
+export const API_BASE_URL = import.meta.env.VITE_API_URL || '/api';
 
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${API_BASE_URL}${path}`, {
